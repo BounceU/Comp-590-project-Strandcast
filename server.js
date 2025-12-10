@@ -21,53 +21,66 @@ app.get('/api/get-turn-credentials', async (req, res) => {
 		res.json(response.data);
 	} catch (error) {
 		console.error("Cloudflare Error:", error.message);
-		res.status(500).json({ error: "Failed to fetch credentials" });
+		res.json({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
 	}
 });
 
-// --- Daisy Chain Logic ---
-let strand = []; // Ordered list of socket IDs
-let scores = {}; // Map: socket.id -> score (0-100)
+// --- STATE MANAGEMENT ---
+// Format: { "StreamName": [socketId1, socketId2, ...] }
+const streams = {};
+const socketStreamMap = {}; // Helper: socketId -> StreamName (for fast lookups on disconnect)
+const scores = {}; // socketId -> Health Score (0-100)
 
 io.on('connection', (socket) => {
 	console.log(`User connected: ${socket.id}`);
-
-	// Default score for new users (optimistic, so they get a chance to prove themselves)
 	scores[socket.id] = 80;
 
-	socket.on('update_score', (score) => {
-		scores[socket.id] = score;
-	});
+	// 0. Send the list of streams to the new user
+	socket.emit('stream_list_update', Object.keys(streams));
 
-	// A. Start Stream (Head)
-	socket.on('start_stream', () => {
-		if (strand.length > 0) {
-			socket.emit('error_msg', "Stream already in progress.");
+	// A. Start New Stream
+	socket.on('start_stream', (streamName) => {
+		if (streams[streamName]) {
+			socket.emit('error_msg', "Stream name already exists.");
 			return;
 		}
-		strand.push(socket.id);
-		console.log("Stream started. Head:", socket.id);
+		if (socketStreamMap[socket.id]) {
+			socket.emit('error_msg', "You are already in a stream.");
+			return;
+		}
+
+		streams[streamName] = [socket.id];
+		socketStreamMap[socket.id] = streamName;
+
+		console.log(`Stream started: ${streamName} by ${socket.id}`);
 		socket.emit('role_assigned', 'head');
+
+		// Broadcast new list to everyone in the lobby
+		io.emit('stream_list_update', Object.keys(streams));
 	});
 
-	// B. Join Stream (Tail)
-	socket.on('join_stream', () => {
-		if (strand.length === 0) {
-			socket.emit('error_msg', "No active stream to join.");
+	// B. Join Existing Stream
+	socket.on('join_stream', (streamName) => {
+		const chain = streams[streamName];
+		if (!chain) {
+			socket.emit('error_msg', "Stream does not exist.");
 			return;
 		}
 
-		const upstreamPeerId = strand[strand.length - 1];
-		strand.push(socket.id);
+		const upstreamPeerId = chain[chain.length - 1];
+		chain.push(socket.id);
+		socketStreamMap[socket.id] = streamName;
 
-		console.log(`User ${socket.id} joined. Upstream: ${upstreamPeerId}`);
+		console.log(`User ${socket.id} joined stream "${streamName}". Upstream: ${upstreamPeerId}`);
 
-		// 1. Tell Upstream to connect to ME
+		// Tell Upstream to connect to ME
 		io.to(upstreamPeerId).emit('connect_to_downstream', { downstreamId: socket.id });
 
-		// 2. Request Keyframe from Head (Delayed to allow connection setup)
+		// Request Keyframe (Targeting the Head of THIS stream)
 		setTimeout(() => {
-			if (strand[0]) io.to(strand[0]).emit('request_keyframe');
+			if (streams[streamName] && streams[streamName][0]) {
+				io.to(streams[streamName][0]).emit('request_keyframe');
+			}
 		}, 2000);
 	});
 
@@ -76,112 +89,139 @@ io.on('connection', (socket) => {
 		io.to(target).emit('signal_msg', { sender: socket.id, type, sdp, candidate });
 	});
 
-	// D. Keyframe Relay
-	socket.on('relay_keyframe_upstream', () => {
-		// In a real robust app, you'd bubble this up the chain.
-		// Here we just blast the Source directly if we know who they are.
-		if (strand[0]) io.to(strand[0]).emit('request_keyframe');
+	// D. Score Updates
+	socket.on('update_score', (score) => {
+		scores[socket.id] = score;
 	});
 
-	// E. Disconnects (Healing)
+	// E. Keyframe Relay
+	socket.on('relay_keyframe_upstream', () => {
+		const streamName = socketStreamMap[socket.id];
+		if (streamName && streams[streamName]) {
+			io.to(streams[streamName][0]).emit('request_keyframe');
+		}
+	});
+
+	// F. Disconnects (Healing)
 	socket.on('disconnect', () => {
-		const index = strand.indexOf(socket.id);
+		delete scores[socket.id];
+		const streamName = socketStreamMap[socket.id];
+
+		if (!streamName) return; // User wasn't in a stream
+
+		const chain = streams[streamName];
+		if (!chain) return;
+
+		const index = chain.indexOf(socket.id);
 		if (index === -1) return;
 
-		console.log(`User ${socket.id} disconnected. Index: ${index}`);
+		console.log(`User ${socket.id} left stream "${streamName}". Index: ${index}`);
 
-		// Head left
+		// Case 1: Head Left -> Destroy Stream
 		if (index === 0) {
-			strand = [];
-			io.emit('stream_ended');
+			delete streams[streamName];
+			// Notify everyone in this stream that it ended
+			chain.forEach(peerId => {
+				if (peerId !== socket.id) io.to(peerId).emit('stream_ended');
+				delete socketStreamMap[peerId];
+			});
+			io.emit('stream_list_update', Object.keys(streams)); // Update Lobby
 			return;
 		}
 
-		// Tail left
-		if (index === strand.length - 1) {
-			strand.pop();
-			return;
+		// Case 2: Tail Left -> Just pop
+		if (index === chain.length - 1) {
+			chain.pop();
+			const newTail = chain[chain.length - 1];
+			if (newTail) io.to(newTail).emit('disconnect_downstream');
+		}
+		// Case 3: Middle Left -> Stitch
+		else {
+			const upstreamNode = chain[index - 1];
+			const downstreamNode = chain[index + 1];
+			chain.splice(index, 1); // Remove node
+
+			console.log(`Healing "${streamName}": ${upstreamNode} -> ${downstreamNode}`);
+			io.to(upstreamNode).emit('connect_to_downstream', { downstreamId: downstreamNode });
+
+			setTimeout(() => {
+				if (streams[streamName] && streams[streamName][0]) {
+					io.to(streams[streamName][0]).emit('request_keyframe');
+				}
+			}, 2000);
 		}
 
-		// Middle left (Stitch)
-		const upstreamNode = strand[index - 1];
-		const downstreamNode = strand[index + 1];
-		strand.splice(index, 1);
+		delete socketStreamMap[socket.id];
+	});
 
-		console.log(`Healing: ${upstreamNode} -> ${downstreamNode}`);
-		io.to(upstreamNode).emit('connect_to_downstream', { downstreamId: downstreamNode });
-
-		setTimeout(() => {
-			if (strand[0]) io.to(strand[0]).emit('request_keyframe');
-		}, 2000);
+	socket.on('join_monitor', () => {
+		socket.join('monitors');
+		// Send immediate state
+		socket.emit('monitor_update', { streams, scores });
 	});
 });
 
-// --- THE OPTIMIZER LOOP ---
+// 2. Broadcast State to Monitors (1Hz)
+// We send the full topology and health scores every second.
 setInterval(() => {
-	if (strand.length < 3) return; // Need at least Head + 2 Nodes to swap anything
+	// Only emit if there is someone watching to save bandwidth
+	const monitorRoom = io.sockets.adapter.rooms.get('monitors');
+	if (monitorRoom && monitorRoom.size > 0) {
+		io.to('monitors').emit('monitor_update', { streams, scores });
+	}
+}, 1000);
 
-	// We iterate from the 2nd node (Index 1) to the end.
-	// Index 0 is HEAD (Source), we never move the source.
-	let swapped = false;
+// --- THE MULTI-STREAM OPTIMIZER ---
+setInterval(() => {
+	// Loop through EVERY active stream
+	Object.keys(streams).forEach(streamName => {
+		const chain = streams[streamName];
 
-	// We look for ONE swap per cycle to minimize chaos.
-	for (let i = 1; i < strand.length - 1; i++) {
-		const current = strand[i];
-		const next = strand[i + 1];
+		if (chain.length < 3) return;
 
-		const scoreCurrent = scores[current] || 0;
-		const scoreNext = scores[next] || 0;
+		// Scan this specific chain
+		for (let i = 1; i < chain.length - 1; i++) {
+			const current = chain[i];
+			const next = chain[i + 1];
 
-		// THRESHOLD: Only swap if the next guy is significantly stronger (+15 points)
-		// This prevents users flip-flopping constantly due to minor fluctuations.
-		if (scoreNext > scoreCurrent + 15) {
-			console.log(`Swapping Weak ${current} (${scoreCurrent}) with Strong ${next} (${scoreNext})`);
+			const scoreCurrent = scores[current] || 0;
+			const scoreNext = scores[next] || 0;
 
-			performSwap(i, i + 1);
-			swapped = true;
-			break; // Stop after one swap to let network settle
+			if (scoreNext > scoreCurrent + 15) {
+				console.log(`[${streamName}] Swapping ${current} (${scoreCurrent}) with ${next} (${scoreNext})`);
+				performSwap(chain, i, i + 1);
+				break; // One swap per stream per cycle
+			}
 		}
-	}
-}, 10000); // Run every 10 seconds
+	});
+}, 10000);
 
-function performSwap(indexA, indexB) {
-	// 1. Update the Array (Logical Swap)
-	const nodeA = strand[indexA];
-	const nodeB = strand[indexB];
-	strand[indexA] = nodeB;
-	strand[indexB] = nodeA;
+function performSwap(chain, indexA, indexB) {
+	const nodeA = chain[indexA];
+	const nodeB = chain[indexB];
+	chain[indexA] = nodeB;
+	chain[indexB] = nodeA;
 
-	// State after swap:
-	// [ ... -> Upstream -> NodeB -> NodeA -> Downstream -> ... ]
+	const upstreamNode = chain[indexA - 1];
+	const downstreamNode = chain[indexB + 1];
 
-	// Identify the relevant neighbors
-	const upstreamNode = strand[indexA - 1]; // The node before the pair
-	const downstreamNode = strand[indexB + 1]; // The node after the pair
-
-	// 2. Instruct the Upstream to connect to the NEW first node (NodeB)
-	if (upstreamNode) {
-		io.to(upstreamNode).emit('connect_to_downstream', { downstreamId: nodeB });
-	}
-
-	// 3. Instruct NodeB to connect to NodeA (The internal link)
+	if (upstreamNode) io.to(upstreamNode).emit('connect_to_downstream', { downstreamId: nodeB });
 	io.to(nodeB).emit('connect_to_downstream', { downstreamId: nodeA });
 
-	// 4. Instruct NodeA to connect to the Downstream (or null if end)
 	if (downstreamNode) {
 		io.to(nodeA).emit('connect_to_downstream', { downstreamId: downstreamNode });
 	} else {
-		// If NodeA is now the tail, it disconnects its downstream
-		io.to(nodeA).emit('disconnect_downstream'); // You might need to add this handler to client
+		io.to(nodeA).emit('disconnect_downstream');
 	}
 
-	// 5. Trigger Keyframes to heal the image
+	// Request Keyframe from Head
 	setTimeout(() => {
-		if (strand[0]) io.to(strand[0]).emit('request_keyframe');
+		if (chain[0]) io.to(chain[0]).emit('request_keyframe');
 	}, 1000);
+	setTimeout(() => {
+		if (chain[0]) io.to(chain[0]).emit('request_keyframe');
+	}, 4000);
 }
-
-
 
 const PORT = process.env.PORT || 3000;
 server.listen(PORT, () => console.log(`Server running on http://localhost:${PORT}`));
